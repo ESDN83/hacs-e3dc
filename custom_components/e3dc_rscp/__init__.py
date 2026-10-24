@@ -107,6 +107,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data[DOMAIN][entry.unique_id] = coordinator
     await coordinator.async_identify_farm(hass)
     await coordinator.async_identify_sgready()
+    await coordinator.async_identify_emergency_power_reserve()
     await coordinator.async_identify_wallboxes(hass)
     await coordinator.async_identify_batteries(hass)
     await _async_enable_additional_production_if_present(hass, entry, coordinator)

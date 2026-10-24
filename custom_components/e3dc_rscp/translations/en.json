@@ -712,6 +712,9 @@
             },
             "battery-wallbox-discharge-limit": {
                 "name": "Battery-to-Wallbox SOC limit"
+            },
+            "emergency-power-reserve": {
+                "name": "Emergency power reserve"
             }
         }
     },

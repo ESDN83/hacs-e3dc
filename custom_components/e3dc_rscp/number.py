@@ -12,7 +12,7 @@ from homeassistant.components.number import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.const import EntityCategory, UnitOfRatio
+from homeassistant.const import EntityCategory, UnitOfEnergy, UnitOfRatio
 
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -71,6 +71,33 @@ async def async_setup_entry(
             entities.append(E3DCNumber(coordinator, desc, entry.unique_id))
         else:
             entities.append(E3DCNumber(coordinator, description, entry.unique_id))
+
+    # Add the emergency power reserve if the E3DC reports one. The E3DC also
+    # reports the largest reserve it accepts, which becomes the upper limit.
+    if coordinator.emergency_power_reserve_available:
+        max_reserve = (
+            coordinator.data.get("emergency-power-reserve-max")
+            or coordinator.data["system-battery-installed-capacity"]
+        )
+        emergency_power_reserve_description = E3DCNumberEntityDescription(
+            key="emergency-power-reserve",
+            translation_key="emergency-power-reserve",
+            icon="mdi:battery-lock",
+            native_min_value=0,
+            native_max_value=int(max_reserve),
+            native_step=1,
+            device_class=NumberDeviceClass.ENERGY_STORAGE,
+            entity_category=EntityCategory.CONFIG,
+            native_unit_of_measurement=UnitOfEnergy.WATT_HOUR,
+            async_set_native_value_action=lambda coordinator, value: (
+                coordinator.async_set_emergency_power_reserve(int(value))
+            ),
+        )
+        entities.append(
+            E3DCNumber(
+                coordinator, emergency_power_reserve_description, entry.unique_id
+            )
+        )
 
     # Add Number descriptions for wallboxes
     for wallbox in coordinator.wallboxes:

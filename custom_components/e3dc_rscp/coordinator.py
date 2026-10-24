@@ -99,9 +99,11 @@ class E3DCCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._sw_version: str = ""
         self._update_guard_powersettings: bool = False
         self._update_guard_wallboxsettings: bool = False
+        self._update_guard_emergency_power_reserve: bool = False
         self.config_entry: ConfigEntry = config_entry
         self._wallboxes: list[E3DCWallbox] = []
         self._sgready_available: bool = False
+        self._emergency_power_reserve_available: bool = False
         self._timezone_offset: int = 0
         self._next_stat_update: float = 0
         self._isFarmController: bool = config_entry.data.get("farmcontroller", False)
@@ -272,6 +274,27 @@ class E3DCCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         else:
             _LOGGER.debug("SG Ready support not active")
 
+    async def async_identify_emergency_power_reserve(self) -> None:
+        """Identify if the E3DC reports an emergency power reserve."""
+        try:
+            reserve: dict[str, Any] = await self.hass.async_add_executor_job(
+                self.proxy.get_emergency_power_reserve
+            )
+        except HomeAssistantError as ex:
+            _LOGGER.warning(
+                "Failed to identify emergency power reserve, assuming unsupported: %s",
+                ex,
+            )
+            self._emergency_power_reserve_available = False
+            return
+
+        self._emergency_power_reserve_available = reserve["energy"] is not None
+        if self._emergency_power_reserve_available:
+            _LOGGER.debug("Emergency power reserve detected")
+            self._process_emergency_power_reserve(reserve)
+        else:
+            _LOGGER.debug("Emergency power reserve not reported")
+
     @property
     def hub_device_id(self) -> str | None:
         """Return the device registry id of the main E3DC hub device."""
@@ -287,6 +310,11 @@ class E3DCCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def sgready_available(self) -> bool:
         """Return if SG Ready information is available."""
         return self._sgready_available
+
+    @property
+    def emergency_power_reserve_available(self) -> bool:
+        """Return if the E3DC reports an emergency power reserve."""
+        return self._emergency_power_reserve_available
 
     @property
     def create_battery_devices(self) -> bool:
@@ -420,6 +448,15 @@ class E3DCCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         _LOGGER.debug("Polling system status information")
         await self._load_and_process_system_status()
 
+        if self._emergency_power_reserve_available:
+            if self._update_guard_emergency_power_reserve is False:
+                _LOGGER.debug("Polling emergency power reserve")
+                await self._load_and_process_emergency_power_reserve()
+            else:
+                _LOGGER.debug(
+                    "Not polling emergency power reserve, it is updating right now"
+                )
+
         # TODO: Check if we need to replace this with a safe IPC sync
         if self._update_guard_powersettings is False:
             _LOGGER.debug("Poll power settings")
@@ -502,6 +539,27 @@ class E3DCCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 continue
 
             self._mydata[key] = bool(system_status[flag])
+
+    async def _load_and_process_emergency_power_reserve(self) -> None:
+        """Load and process the emergency power reserve."""
+        try:
+            reserve: dict[str, Any] = await self.hass.async_add_executor_job(
+                self.proxy.get_emergency_power_reserve
+            )
+        except HomeAssistantError as ex:
+            _LOGGER.warning(
+                "Failed to load emergency power reserve, not updating data: %s", ex
+            )
+            return
+
+        self._process_emergency_power_reserve(reserve)
+
+    def _process_emergency_power_reserve(self, reserve: dict[str, Any]) -> None:
+        """Store the emergency power reserve values."""
+        self._mydata["emergency-power-reserve"] = reserve["energy"]
+        # The answer to a write carries no maximum, keep the last known one.
+        if reserve["max-energy"] is not None:
+            self._mydata["emergency-power-reserve-max"] = reserve["max-energy"]
 
     async def _load_and_process_poll(self) -> None:
         """Load and process standard poll data."""
@@ -774,6 +832,24 @@ class E3DCCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._update_guard_powersettings = False
 
         _LOGGER.debug("Updated powersaving to %s", enabled)
+        return True
+
+    async def async_set_emergency_power_reserve(self, energy_wh: int) -> bool:
+        """Set the emergency power reserve in Wh."""
+        _LOGGER.debug("Updating emergency power reserve to %s Wh", energy_wh)
+
+        try:
+            self._update_guard_emergency_power_reserve = True
+            reserve: dict[str, Any] = await self.hass.async_add_executor_job(
+                self.proxy.set_emergency_power_reserve, energy_wh
+            )
+            self._process_emergency_power_reserve(reserve)
+        finally:
+            self._update_guard_emergency_power_reserve = False
+
+        _LOGGER.debug(
+            "Successfully updated emergency power reserve to %s Wh", reserve["energy"]
+        )
         return True
 
     async def async_set_battery_before_car_mode(self, enabled: bool) -> bool:
