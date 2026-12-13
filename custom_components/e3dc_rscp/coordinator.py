@@ -28,6 +28,7 @@ from homeassistant.const import (
 from custom_components.e3dc_rscp.utils import (
     initialize_farm_controller_flow_if_needed,
     async_register_device,
+    finite_float_or_none,
 )
 
 from .const import (
@@ -76,6 +77,15 @@ _SYSTEM_STATUS_FLAGS: Final[dict[str, str]] = {
     "wallBoxAlive": "system-wallbox-alive",
 }
 
+# EMS_EMERGENCY_POWER_STATUS / Modbus register 40084
+_EMERGENCY_POWER_STATUS_MAP: Final[dict[int, str]] = {
+    0: "not_supported",
+    1: "active",
+    2: "not_active",
+    3: "not_available",
+    4: "motor_switch_wrong_position",
+}
+
 
 class E3DCWallbox(TypedDict):
     """E3DC Wallbox, keeps general information, attributes and identity data for an individual wallbox."""
@@ -106,6 +116,7 @@ class E3DCCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._emergency_power_reserve_available: bool = False
         self._timezone_offset: int = 0
         self._next_stat_update: float = 0
+        self._pvi_temperature_count: int = 0
         self._isFarmController: bool = config_entry.data.get("farmcontroller", False)
         self._hub_device_id: str | None = None
 
@@ -149,6 +160,7 @@ class E3DCCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Have a call to autoconf, then connect with it.
         await self.hass.async_add_executor_job(self.proxy.connect)
         await self._async_connect_additional_powermeters()
+        await self._async_identify_pvi_temperatures()
 
         self._mydata["system-derate-percent"] = self.proxy.e3dc.deratePercent
         self._mydata["system-derate-power"] = self.proxy.e3dc.deratePower
@@ -317,6 +329,11 @@ class E3DCCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return self._emergency_power_reserve_available
 
     @property
+    def pvi_temperature_count(self) -> int:
+        """Return the number of PVI temperature sensors on the first inverter."""
+        return self._pvi_temperature_count
+
+    @property
     def create_battery_devices(self) -> bool:
         """Flag indicating if battery devices should be created."""
         return self.battery_manager.create_battery_devices
@@ -380,12 +397,40 @@ class E3DCCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     raise KeyError(f"Key {key} not found in wallbox with index {index}")
         raise ValueError(f"Wallbox with index {index} not found")
 
+    async def _async_identify_pvis(self) -> list[dict[str, Any]]:
+        """Identify installed PVIs, empty if unsupported (e.g. Farm Controller, #424)."""
+        if self._isFarmController:
+            return []
+        try:
+            return await self.hass.async_add_executor_job(self.proxy.get_pvis)
+        except HomeAssistantError as ex:
+            _LOGGER.warning("Failed to identify PVIs, skipping PVI sensors: %s", ex)
+            return []
+
+    async def _async_identify_pvi_temperatures(self) -> None:
+        """Identify the PVI temperature sensor count, zero if unsupported."""
+        self._pvi_temperature_count = 0
+        if self._isFarmController:
+            return
+        try:
+            self._pvi_temperature_count = await self.hass.async_add_executor_job(
+                self.proxy.get_pvi_temperature_count
+            )
+        except HomeAssistantError as ex:
+            _LOGGER.warning(
+                "Failed to identify PVI temperature sensors, skipping them: %s", ex
+            )
+
     async def _async_connect_additional_powermeters(self) -> None:
         """Identify the installed powermeters and reconnect to E3DC with this config."""
         # TODO: Restructure config so that we are indexed by powemeter ID.
         self.proxy.e3dc_config["powermeters"] = await self.hass.async_add_executor_job(
             self.proxy.get_powermeters
         )
+        # Keep discovered PVIs (incl. corrected max string count, see #413)
+        # across reconnect, otherwise pye3dc falls back to [{"index": 0}]
+        # without a "strings" key.
+        self.proxy.e3dc_config["pvis"] = await self._async_identify_pvis()
 
         for powermeter in self.proxy.e3dc_config["powermeters"]:
             if powermeter["type"] == PowermeterType.PM_TYPE_ROOT.value:
@@ -457,6 +502,9 @@ class E3DCCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "Not polling emergency power reserve, it is updating right now"
                 )
 
+        _LOGGER.debug("Polling emergency power status")
+        await self._load_and_process_emergency_power_status()
+
         # TODO: Check if we need to replace this with a safe IPC sync
         if self._update_guard_powersettings is False:
             _LOGGER.debug("Poll power settings")
@@ -472,6 +520,9 @@ class E3DCCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         _LOGGER.debug("Polling additional powermeters")
         await self._load_and_process_powermeters_data()
+
+        _LOGGER.debug("Polling PVI string data")
+        await self._load_and_process_pvi_strings_data()
 
         if self._update_guard_wallboxsettings is False:
             if self.wallboxes:
@@ -490,8 +541,10 @@ class E3DCCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # minutes anyway, this should be a good compromise to get the metrics shortly
         # before the end of the day.
         if self._next_stat_update < time():
-            _LOGGER.debug("Polling today's power metrics")
+            _LOGGER.debug("Polling DB power metrics (day/month/year)")
             await self._load_and_process_db_data_today()
+            await self._load_and_process_db_data_timespan("MONTH", "db-month")
+            await self._load_and_process_db_data_timespan("YEAR", "db-year")
             self._next_stat_update = time() + _STAT_REFRESH_INTERVAL
             # TODO: Reduce interval further, but take start_ts into account to get an
             # end of day reading of the metric.
@@ -595,6 +648,29 @@ class E3DCCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             _LOGGER.debug("Unknown power mode %s", power_mode)
             self._mydata["power-mode"] = f"Power mode {power_mode}"
 
+    def _apply_db_data(self, prefix: str, db_data: dict[str, Any]) -> None:
+        """Map E3DC DB statistics into coordinator data under the given prefix."""
+        # The E3DC may report NaN (e.g. when production just started). Home
+        # Assistant rejects non-finite numeric states, so map those to None.
+        for key, source in (
+            ("autarky", "autarky"),
+            ("battery-charge", "bat_power_in"),
+            ("battery-discharge", "bat_power_out"),
+            ("grid-consumption", "grid_power_out"),
+            ("grid-production", "grid_power_in"),
+            ("house-consumption", "consumption"),
+            ("selfconsumption", "consumed_production"),
+            ("solar-production", "solarProduction"),
+        ):
+            self._mydata[f"{prefix}-{key}"] = finite_float_or_none(db_data[source])
+
+        # Powermeter production can be signed depending on meter orientation.
+        pm0 = abs(finite_float_or_none(db_data.get("pm0Production")) or 0)
+        pm1 = abs(finite_float_or_none(db_data.get("pm1Production")) or 0)
+        self._mydata[f"{prefix}-pm0-production"] = pm0
+        self._mydata[f"{prefix}-pm1-production"] = pm1
+        self._mydata[f"{prefix}-additional-production"] = pm0 + pm1
+
     async def _load_and_process_db_data_today(self) -> None:
         """Load and process retrieved db data settings."""
         try:
@@ -605,15 +681,28 @@ class E3DCCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             _LOGGER.warning("Failed to load daily stats, not updating data: %s", ex)
             return
 
-        self._mydata["db-day-autarky"] = db_data["autarky"]
-        self._mydata["db-day-battery-charge"] = db_data["bat_power_in"]
-        self._mydata["db-day-battery-discharge"] = db_data["bat_power_out"]
-        self._mydata["db-day-grid-consumption"] = db_data["grid_power_out"]
-        self._mydata["db-day-grid-production"] = db_data["grid_power_in"]
-        self._mydata["db-day-house-consumption"] = db_data["consumption"]
-        self._mydata["db-day-selfconsumption"] = db_data["consumed_production"]
-        self._mydata["db-day-solar-production"] = db_data["solarProduction"]
+        self._apply_db_data("db-day", db_data)
         self._mydata["db-day-startts"] = db_data["startTimestamp"]
+
+    async def _load_and_process_db_data_timespan(
+        self, timespan: str, prefix: str
+    ) -> None:
+        """Load and process DB statistics for MONTH or YEAR."""
+        try:
+            db_data: dict[str, Any] = await self.hass.async_add_executor_job(
+                self.proxy.get_db_data_timespan, timespan
+            )
+        except HomeAssistantError as ex:
+            _LOGGER.warning(
+                "Failed to load %s stats, not updating data: %s", timespan.lower(), ex
+            )
+            return
+
+        if not db_data:
+            _LOGGER.debug("Empty %s DB stats response, keeping previous data", timespan)
+            return
+
+        self._apply_db_data(prefix, db_data)
 
     async def _load_and_process_manual_charge(self) -> None:
         """Loand and process manual charge status."""
@@ -642,6 +731,51 @@ class E3DCCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         for key, value in request_data.items():
             self._mydata[key] = value
+
+    async def _load_and_process_pvi_strings_data(self) -> None:
+        """Load and process per-string PV DC metrics."""
+        try:
+            request_data: dict[str, Any] = await self.hass.async_add_executor_job(
+                self.proxy.get_pvi_strings_data
+            )
+        except HomeAssistantError as ex:
+            _LOGGER.warning("Failed to load PVI string data, not updating data: %s", ex)
+            return
+
+        for key, value in request_data.items():
+            self._mydata[key] = value
+
+    async def _load_and_process_emergency_power_status(self) -> None:
+        """Load and process detailed EMS emergency power status."""
+        try:
+            request_data: dict[str, Any] = await self.hass.async_add_executor_job(
+                self.proxy.get_emergency_power_status
+            )
+        except HomeAssistantError as ex:
+            _LOGGER.warning(
+                "Failed to load emergency power status, not updating data: %s", ex
+            )
+            return
+
+        raw_status = request_data["emergency-power-status"]
+        try:
+            status_code = int(raw_status)
+        except (TypeError, ValueError):
+            _LOGGER.warning(
+                "Unknown emergency power status %s, keeping previous state", raw_status
+            )
+            return
+
+        mapped_status = _EMERGENCY_POWER_STATUS_MAP.get(status_code)
+        if mapped_status is None:
+            # ENUM sensor rejects unknown options; keep previous mapped state.
+            _LOGGER.warning(
+                "Unknown emergency power status %s, keeping previous state",
+                status_code,
+            )
+        else:
+            self._mydata["emergency-power-status"] = mapped_status
+        self._mydata["emergency-power-numeric-status"] = status_code
 
     async def _load_and_process_sgready_state(self) -> None:
         """Loand and process SG Ready state."""
@@ -797,7 +931,7 @@ class E3DCCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             connections=(
                 {(dr.CONNECTION_NETWORK_MAC, self.proxy.e3dc.macAddress)}
                 if not self._isFarmController
-                else None
+                else set()
             ),
             identifiers={(DOMAIN, self.uid)},
             sw_version=self._sw_version,

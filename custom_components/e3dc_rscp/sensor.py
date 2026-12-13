@@ -18,6 +18,7 @@ from homeassistant.const import (
     UnitOfElectricCurrent,
     UnitOfElectricPotential,
     UnitOfEnergy,
+    UnitOfFrequency,
     UnitOfPower,
     UnitOfRatio,
     UnitOfTemperature,
@@ -47,6 +48,70 @@ class E3DCSensorEntityDescription(SensorEntityDescription):
     icons: dict[str, str] = None
 
 
+def _db_energy_sensor(
+    key: str, icon: str, *, enabled_default: bool = True
+) -> E3DCSensorEntityDescription:
+    """Build a Wh TOTAL_INCREASING DB statistic sensor."""
+    return E3DCSensorEntityDescription(
+        key=key,
+        translation_key=key,
+        icon=icon,
+        native_unit_of_measurement=UnitOfEnergy.WATT_HOUR,
+        suggested_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        suggested_display_precision=2,
+        device_class=SensorDeviceClass.ENERGY,
+        state_class=SensorStateClass.TOTAL_INCREASING,
+        entity_registry_enabled_default=enabled_default,
+    )
+
+
+def _db_percent_sensor(key: str) -> E3DCSensorEntityDescription:
+    """Build a percent MEASUREMENT DB statistic sensor."""
+    return E3DCSensorEntityDescription(
+        key=key,
+        translation_key=key,
+        icon="mdi:cloud-percent-outline",
+        native_unit_of_measurement=UnitOfRatio.PERCENTAGE,
+        suggested_display_precision=0,
+        device_class=SensorDeviceClass.POWER_FACTOR,
+        state_class=SensorStateClass.MEASUREMENT,
+    )
+
+
+def _db_span_sensors(prefix: str) -> tuple[E3DCSensorEntityDescription, ...]:
+    """Sensors for one DB timespan prefix (db-day / db-month / db-year)."""
+    return (
+        _db_percent_sensor(f"{prefix}-autarky"),
+        _db_energy_sensor(f"{prefix}-battery-charge", "mdi:battery-charging-outline"),
+        _db_energy_sensor(
+            f"{prefix}-battery-discharge", "mdi:battery-arrow-down-outline"
+        ),
+        _db_energy_sensor(
+            f"{prefix}-grid-consumption", "mdi:transmission-tower-export"
+        ),
+        _db_energy_sensor(f"{prefix}-house-consumption", "mdi:home-import-outline"),
+        _db_energy_sensor(f"{prefix}-grid-production", "mdi:transmission-tower-import"),
+        _db_energy_sensor(f"{prefix}-solar-production", "mdi:solar-power"),
+        _db_percent_sensor(f"{prefix}-selfconsumption"),
+        _db_energy_sensor(
+            f"{prefix}-pm0-production",
+            "mdi:meter-electric-outline",
+            enabled_default=False,
+        ),
+        _db_energy_sensor(
+            f"{prefix}-pm1-production",
+            "mdi:meter-electric-outline",
+            enabled_default=False,
+        ),
+        # Enabled in async_setup_entry when an additional source is present.
+        _db_energy_sensor(
+            f"{prefix}-additional-production",
+            "mdi:solar-power-variant-outline",
+            enabled_default=False,
+        ),
+    )
+
+
 SENSOR_DESCRIPTIONS: Final[tuple[E3DCSensorEntityDescription, ...]] = (
     # DIAGNOSTIC SENSORS
     E3DCSensorEntityDescription(
@@ -68,7 +133,6 @@ SENSOR_DESCRIPTIONS: Final[tuple[E3DCSensorEntityDescription, ...]] = (
         suggested_display_precision=1,
         device_class=SensorDeviceClass.POWER,
         state_class=SensorStateClass.MEASUREMENT,
-        entity_registry_enabled_default=False,
     ),
     E3DCSensorEntityDescription(
         key="system-battery-installed-capacity",
@@ -102,7 +166,6 @@ SENSOR_DESCRIPTIONS: Final[tuple[E3DCSensorEntityDescription, ...]] = (
         suggested_display_precision=1,
         device_class=SensorDeviceClass.POWER,
         state_class=SensorStateClass.MEASUREMENT,
-        entity_registry_enabled_default=False,
     ),
     E3DCSensorEntityDescription(
         key="system-battery-charge-max",
@@ -143,7 +206,6 @@ SENSOR_DESCRIPTIONS: Final[tuple[E3DCSensorEntityDescription, ...]] = (
         suggested_display_precision=0,
         device_class=SensorDeviceClass.POWER,
         state_class=SensorStateClass.MEASUREMENT,
-        entity_registry_enabled_default=False,
     ),
     E3DCSensorEntityDescription(
         key="system-battery-discharge-minimum-default",
@@ -226,6 +288,108 @@ SENSOR_DESCRIPTIONS: Final[tuple[E3DCSensorEntityDescription, ...]] = (
             ("pvi", "mdi:solar-power"),
         )
         for phase in ("l1", "l2", "l3")
+    ),
+    # Grid phase voltages from the root powermeter (PM_VOLTAGE_L1–L3).
+    *(
+        E3DCSensorEntityDescription(
+            key=f"grid-voltage-{phase}",
+            translation_key=f"grid-voltage-{phase}",
+            icon="mdi:sine-wave",
+            native_unit_of_measurement=UnitOfElectricPotential.VOLT,
+            suggested_display_precision=1,
+            device_class=SensorDeviceClass.VOLTAGE,
+            state_class=SensorStateClass.MEASUREMENT,
+        )
+        for phase in ("l1", "l2", "l3")
+    ),
+    # Inverter AC voltage/current per phase.
+    *(
+        E3DCSensorEntityDescription(
+            key=f"pvi-voltage-{phase}",
+            translation_key=f"pvi-voltage-{phase}",
+            icon="mdi:sine-wave",
+            native_unit_of_measurement=UnitOfElectricPotential.VOLT,
+            suggested_display_precision=1,
+            device_class=SensorDeviceClass.VOLTAGE,
+            state_class=SensorStateClass.MEASUREMENT,
+        )
+        for phase in ("l1", "l2", "l3")
+    ),
+    *(
+        E3DCSensorEntityDescription(
+            key=f"pvi-current-{phase}",
+            translation_key=f"pvi-current-{phase}",
+            icon="mdi:current-ac",
+            native_unit_of_measurement=UnitOfElectricCurrent.AMPERE,
+            suggested_display_precision=2,
+            device_class=SensorDeviceClass.CURRENT,
+            state_class=SensorStateClass.MEASUREMENT,
+        )
+        for phase in ("l1", "l2", "l3")
+    ),
+    # Root powermeter energy per phase (signed net energy → TOTAL).
+    *(
+        E3DCSensorEntityDescription(
+            key=f"grid-energy-{phase}",
+            translation_key=f"grid-energy-{phase}",
+            icon="mdi:transmission-tower",
+            native_unit_of_measurement=UnitOfEnergy.WATT_HOUR,
+            suggested_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+            suggested_display_precision=2,
+            device_class=SensorDeviceClass.ENERGY,
+            state_class=SensorStateClass.TOTAL,
+        )
+        for phase in ("l1", "l2", "l3")
+    ),
+    E3DCSensorEntityDescription(
+        key="pvi-frequency",
+        translation_key="pvi-frequency",
+        icon="mdi:sine-wave",
+        native_unit_of_measurement=UnitOfFrequency.HERTZ,
+        suggested_display_precision=2,
+        device_class=SensorDeviceClass.FREQUENCY,
+        state_class=SensorStateClass.MEASUREMENT,
+    ),
+    E3DCSensorEntityDescription(
+        key="pvi-system-mode",
+        translation_key="pvi-system-mode",
+        icon="mdi:cog-outline",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
+    ),
+    E3DCSensorEntityDescription(
+        key="pvi-power-mode",
+        translation_key="pvi-power-mode",
+        icon="mdi:lightning-bolt-outline",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
+    ),
+    E3DCSensorEntityDescription(
+        key="emergency-power-status",
+        translation_key="emergency-power-status",
+        icon="mdi:home-lightning-bolt-outline",
+        device_class=SensorDeviceClass.ENUM,
+        options=[
+            "not_supported",
+            "active",
+            "not_active",
+            "not_available",
+            "motor_switch_wrong_position",
+        ],
+        icons={
+            "not_supported": "mdi:home-lightning-bolt-outline",
+            "active": "mdi:home-lightning-bolt",
+            "not_active": "mdi:home-lightning-bolt-outline",
+            "not_available": "mdi:home-alert-outline",
+            "motor_switch_wrong_position": "mdi:electric-switch",
+        },
+    ),
+    E3DCSensorEntityDescription(
+        key="emergency-power-numeric-status",
+        translation_key="emergency-power-numeric-status",
+        icon="mdi:numeric",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
     ),
     E3DCSensorEntityDescription(
         key="grid-netchange",
@@ -326,84 +490,9 @@ SENSOR_DESCRIPTIONS: Final[tuple[E3DCSensorEntityDescription, ...]] = (
         state_class=SensorStateClass.MEASUREMENT,
     ),
     # LONGTERM STATISTIC SENSORS
-    E3DCSensorEntityDescription(
-        key="db-day-autarky",
-        translation_key="db-day-autarky",
-        icon="mdi:cloud-percent-outline",
-        native_unit_of_measurement=UnitOfRatio.PERCENTAGE,
-        suggested_display_precision=0,
-        device_class=SensorDeviceClass.POWER_FACTOR,
-        state_class=SensorStateClass.MEASUREMENT,
-    ),
-    E3DCSensorEntityDescription(
-        key="db-day-battery-charge",
-        translation_key="db-day-battery-charge",
-        icon="mdi:battery-charging-outline",
-        native_unit_of_measurement=UnitOfEnergy.WATT_HOUR,
-        suggested_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-        suggested_display_precision=2,
-        device_class=SensorDeviceClass.ENERGY,
-        state_class=SensorStateClass.TOTAL_INCREASING,
-    ),
-    E3DCSensorEntityDescription(
-        key="db-day-battery-discharge",
-        translation_key="db-day-battery-discharge",
-        icon="mdi:battery-arrow-down-outline",
-        native_unit_of_measurement=UnitOfEnergy.WATT_HOUR,
-        suggested_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-        suggested_display_precision=2,
-        device_class=SensorDeviceClass.ENERGY,
-        state_class=SensorStateClass.TOTAL_INCREASING,
-    ),
-    E3DCSensorEntityDescription(
-        key="db-day-grid-consumption",
-        translation_key="db-day-grid-consumption",
-        icon="mdi:transmission-tower-export",
-        native_unit_of_measurement=UnitOfEnergy.WATT_HOUR,
-        suggested_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-        suggested_display_precision=2,
-        device_class=SensorDeviceClass.ENERGY,
-        state_class=SensorStateClass.TOTAL_INCREASING,
-    ),
-    E3DCSensorEntityDescription(
-        key="db-day-house-consumption",
-        translation_key="db-day-house-consumption",
-        icon="mdi:home-import-outline",
-        native_unit_of_measurement=UnitOfEnergy.WATT_HOUR,
-        suggested_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-        suggested_display_precision=2,
-        device_class=SensorDeviceClass.ENERGY,
-        state_class=SensorStateClass.TOTAL_INCREASING,
-    ),
-    E3DCSensorEntityDescription(
-        key="db-day-grid-production",
-        translation_key="db-day-grid-production",
-        icon="mdi:transmission-tower-import",
-        native_unit_of_measurement=UnitOfEnergy.WATT_HOUR,
-        suggested_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-        suggested_display_precision=2,
-        device_class=SensorDeviceClass.ENERGY,
-        state_class=SensorStateClass.TOTAL_INCREASING,
-    ),
-    E3DCSensorEntityDescription(
-        key="db-day-solar-production",
-        translation_key="db-day-solar-production",
-        icon="mdi:solar-power",
-        native_unit_of_measurement=UnitOfEnergy.WATT_HOUR,
-        suggested_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-        suggested_display_precision=2,
-        device_class=SensorDeviceClass.ENERGY,
-        state_class=SensorStateClass.TOTAL_INCREASING,
-    ),
-    E3DCSensorEntityDescription(
-        key="db-day-selfconsumption",
-        translation_key="db-day-selfconsumption",
-        icon="mdi:cloud-percent-outline",
-        native_unit_of_measurement=UnitOfRatio.PERCENTAGE,
-        suggested_display_precision=0,
-        device_class=SensorDeviceClass.POWER_FACTOR,
-        state_class=SensorStateClass.MEASUREMENT,
-    ),
+    *_db_span_sensors("db-day"),
+    *_db_span_sensors("db-month"),
+    *_db_span_sensors("db-year"),
     E3DCSensorEntityDescription(
         key="power-mode",
         translation_key="power-mode",
@@ -586,7 +675,6 @@ BATTERY_SENSOR_DESCRIPTION_TEMPLATES: dict[str, dict[str, Any]] = {
         "state_class": SensorStateClass.MEASUREMENT,
         "suggested_display_precision": 0,
         "entity_category": EntityCategory.DIAGNOSTIC,
-        "entity_registry_enabled_default": False,
     },
     "status": {
         "translation_key": "battery-module-status",
@@ -880,7 +968,13 @@ async def async_setup_entry(
         # Enable the aggregated additional-production sensor only when an
         # external source is present (see issue #43). Keep it disabled by
         # default otherwise so installs without an extra inverter stay clean.
-        if description.key == "additional-production":
+        # Same for DB day/month/year additional-production energy totals (#145).
+        if description.key in (
+            "additional-production",
+            "db-day-additional-production",
+            "db-month-additional-production",
+            "db-year-additional-production",
+        ):
             description = replace(
                 description,
                 entity_registry_enabled_default=additional_production_available,
@@ -942,6 +1036,110 @@ async def async_setup_entry(
             state_class=SensorStateClass.MEASUREMENT,
         )
         entities.append(E3DCSensor(coordinator, power_description, entry.unique_id))
+
+        for phase in ("l1", "l2", "l3"):
+            phase_energy_description = E3DCSensorEntityDescription(
+                has_entity_name=True,
+                name=f"{powermeter_config['name']} L{phase[-1]} energy",
+                key=f"{powermeter_config['key']}-energy-{phase}",
+                icon="mdi:meter-electric",
+                native_unit_of_measurement=UnitOfEnergy.WATT_HOUR,
+                suggested_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+                suggested_display_precision=2,
+                device_class=SensorDeviceClass.ENERGY,
+                state_class=powermeter_config["total-state-class"],
+            )
+            entities.append(
+                E3DCSensor(coordinator, phase_energy_description, entry.unique_id)
+            )
+
+    # PVI temperature sensors (count discovered at connect).
+    for temp_num in range(1, coordinator.pvi_temperature_count + 1):
+        entities.append(
+            E3DCSensor(
+                coordinator,
+                E3DCSensorEntityDescription(
+                    key=f"pvi-temperature-{temp_num}",
+                    translation_key="pvi-temperature",
+                    translation_placeholders={"sensor": str(temp_num)},
+                    icon="mdi:thermometer",
+                    native_unit_of_measurement=UnitOfTemperature.CELSIUS,
+                    suggested_display_precision=1,
+                    device_class=SensorDeviceClass.TEMPERATURE,
+                    state_class=SensorStateClass.MEASUREMENT,
+                ),
+                entry.unique_id,
+            )
+        )
+
+    # Per-string PV DC metrics (MPP trackers) from the first PVI.
+    for string_num in range(1, coordinator.proxy.pvi_string_count() + 1):
+        prefix = f"pvi-string-{string_num}"
+        entities.append(
+            E3DCSensor(
+                coordinator,
+                E3DCSensorEntityDescription(
+                    key=f"{prefix}-power",
+                    translation_key="pvi-string-power",
+                    translation_placeholders={"string": str(string_num)},
+                    icon="mdi:solar-power",
+                    native_unit_of_measurement=UnitOfPower.WATT,
+                    suggested_display_precision=0,
+                    device_class=SensorDeviceClass.POWER,
+                    state_class=SensorStateClass.MEASUREMENT,
+                ),
+                entry.unique_id,
+            )
+        )
+        entities.append(
+            E3DCSensor(
+                coordinator,
+                E3DCSensorEntityDescription(
+                    key=f"{prefix}-voltage",
+                    translation_key="pvi-string-voltage",
+                    translation_placeholders={"string": str(string_num)},
+                    icon="mdi:sine-wave",
+                    native_unit_of_measurement=UnitOfElectricPotential.VOLT,
+                    suggested_display_precision=1,
+                    device_class=SensorDeviceClass.VOLTAGE,
+                    state_class=SensorStateClass.MEASUREMENT,
+                ),
+                entry.unique_id,
+            )
+        )
+        entities.append(
+            E3DCSensor(
+                coordinator,
+                E3DCSensorEntityDescription(
+                    key=f"{prefix}-current",
+                    translation_key="pvi-string-current",
+                    translation_placeholders={"string": str(string_num)},
+                    icon="mdi:current-dc",
+                    native_unit_of_measurement=UnitOfElectricCurrent.AMPERE,
+                    suggested_display_precision=2,
+                    device_class=SensorDeviceClass.CURRENT,
+                    state_class=SensorStateClass.MEASUREMENT,
+                ),
+                entry.unique_id,
+            )
+        )
+        entities.append(
+            E3DCSensor(
+                coordinator,
+                E3DCSensorEntityDescription(
+                    key=f"{prefix}-energy",
+                    translation_key="pvi-string-energy",
+                    translation_placeholders={"string": str(string_num)},
+                    icon="mdi:solar-power-variant",
+                    native_unit_of_measurement=UnitOfEnergy.WATT_HOUR,
+                    suggested_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+                    suggested_display_precision=2,
+                    device_class=SensorDeviceClass.ENERGY,
+                    state_class=SensorStateClass.TOTAL_INCREASING,
+                ),
+                entry.unique_id,
+            )
+        )
 
     # Create battery pack sensors first, before module sensors
     # This ensures pack devices are registered before modules reference them via via_device_id
